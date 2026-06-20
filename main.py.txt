@@ -1,0 +1,85 @@
+import os, math, time
+from datetime import datetime, timedelta
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+LOOKBACK_DAYS    = 260
+SKIP_RECENT_DAYS = 22
+MA200_PERIOD     = 200
+TOP_N            = 10
+BATCH            = 40
+
+def load_tickers():
+    p = os.path.join(os.path.dirname(__file__), "tickers.txt")
+    if not os.path.exists(p):
+        return ["AAPL","MSFT","NVDA","AMZN","GOOGL","META","TSLA","AVGO"]
+    with open(p) as f:
+        return [l.strip().upper() for l in f if l.strip() and not l.startswith("#")]
+
+def scan_batch(syms):
+    try:
+        start = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+        data = yf.download(syms, start=start, group_by="ticker",
+                           auto_adjust=True, threads=4, progress=False, show_errors=False)
+    except:
+        return []
+    out = []
+    for s in syms:
+        try:
+            df = data if (isinstance(data,pd.DataFrame) and data.columns.nlevels==1) else data.get(s)
+            if df is None: continue
+            c = df["Close"].dropna()
+            if len(c) < MA200_PERIOD+20: continue
+            cur = float(c.iloc[-1])
+            if cur < 5: continue
+
+            ma200 = c.iloc[-MA200_PERIOD:].mean()
+            if cur <= ma200: continue
+
+            p1m  = float(c.iloc[-(SKIP_RECENT_DAYS+1)])
+            p13m = float(c.iloc[-(LOOKBACK_DAYS+1)])
+            if p13m <= 0: continue
+            mom = (p1m / p13m) - 1.0
+            if mom <= 0: continue
+
+            sl = c.iloc[-(LOOKBACK_DAYS+1):-(SKIP_RECENT_DAYS)]
+            if len(sl)<30: continue
+            rets = np.log(sl.values[1:]/sl.values[:-1])
+            vol = float(np.std(rets))*math.sqrt(252)
+            if vol < 1e-6: continue
+
+            out.append(dict(
+                sym=s, cur=round(cur,2), ma200=round(ma200,2),
+                mom_pct=round(mom*100,1), vol_pct=round(vol*100,1),
+                score=round(mom/vol,4),
+                above=round((cur/ma200-1)*100,1)
+            ))
+        except: continue
+    return out
+
+def main():
+    print("=== US Momentum Scan ===")
+    syms = load_tickers()
+    print(f"Tickers: {len(syms)}")
+    res = []
+    for i in range(0, len(syms), BATCH):
+        chunk = syms[i:i+BATCH]
+        print(f"  batch {i//BATCH+1}: {chunk[0]}..{chunk[-1]}")
+        res += scan_batch(chunk)
+        time.sleep(2)
+
+    if not res:
+        msg = "[!] No symbols passed filters. Try expanding tickers.txt or check if market is deeply red."
+    else:
+        top = sorted(res, key=lambda x:x["score"], reverse=True)[:TOP_N]
+        lines = [f"US Momentum Top {len(top)}  |  {datetime.now():%Y-%m-%d}",
+                 "-"*48]
+        for i,r in enumerate(top,1):
+            lines.append(f"#{i:02d} {r['sym']:<7} ${r['cur']:>8.2f}  mom={r['mom_pct']:>+5.1f}%  vol={r['vol_pct']:>4.1f}%  score={r['score']:>+6.3f}  MA200+{r['above']:.1f}%")
+        msg = "\n".join(lines)
+    print("\n"+msg+"\n")
+    with open(os.path.join(os.path.dirname(__file__),"latest_report.txt"),"w") as f: f.write(msg)
+
+if __name__=="__main__":
+    main()
